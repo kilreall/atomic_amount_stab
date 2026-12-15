@@ -1,0 +1,11 @@
+{
+  "port": "auto",
+  "target": 10000000,
+  "kp": 0.00001,
+  "ki": 0,
+  "kd": 0,
+  "tau_d": 0.3,
+  "bias_pct": 0,
+  "limit_pct": 30,
+  "timeout_ms": 1000
+}
