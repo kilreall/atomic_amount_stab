@@ -1,11 +1,21 @@
-"""Окно AtomPI. Обмен с UNO и чтение файла идут в отдельном потоке."""
+"""Окно AtomPI.
+
+Путь настройки: commit → Session → Bridge.configure → подтверждение в receive.
+Путь измерения: Bridge.events → receive → handle_event → show_state.
+Все изменения виджетов выполняются в главном потоке Qt.
+"""
+
 import queue
 import sys
-from PyQt5 import QtCore as C, QtWidgets as W, QtGui as G
+
+from PyQt5 import QtCore, QtGui, QtWidgets
 from serial.tools import list_ports
-from atom_pi import Session, Bridge, PI_FIELDS
 
+from atom_pi import PI_FIELDS, Bridge, Session, State, parse_setting
 
+# 1. Оформление и общие элементы
+
+UI_POLL_MS = 30  # это только период чтения очереди окна, а не шаг ПИ
 STYLE = """
 QWidget { color: #172f42; font-size: 14px; }
 QWidget#main { background: #eff3f6; }
@@ -37,16 +47,18 @@ QProgressBar::chunk { background: #138575; border-radius: 3px; }
 
 
 def label(text, style="muted"):
-    w = W.QLabel(text)
+    """Вернуть метку с обычным текстом text и стилем style."""
+    w = QtWidgets.QLabel(text)
     w.setObjectName(style)
-    w.setTextFormat(C.Qt.PlainText)
+    w.setTextFormat(QtCore.Qt.PlainText)
     return w
 
 
 def card():
-    frame = W.QFrame()
+    """Создать рамку и сетку для одного блока настроек."""
+    frame = QtWidgets.QFrame()
     frame.setObjectName("card")
-    box = W.QGridLayout(frame)
+    box = QtWidgets.QGridLayout(frame)
     box.setContentsMargins(16, 13, 16, 14)
     box.setHorizontalSpacing(14)
     box.setVerticalSpacing(7)
@@ -54,11 +66,15 @@ def card():
 
 
 def number(v):
+    """Записать число v компактно для поля ввода."""
     return f"{v:.12g}"
 
 
-class Ports(W.QComboBox):
+class Ports(QtWidgets.QComboBox):
+    """Список портов, которые сейчас видит операционная система."""
+
     def showPopup(self):
+        """Обновить порты перед раскрытием списка, сохранив текущий выбор."""
         current = self.currentText()
         ports = ["auto"] + sorted(p.device for p in list_ports.comports())
         self.clear()
@@ -67,28 +83,58 @@ class Ports(W.QComboBox):
         super().showPopup()
 
 
-class Window(W.QWidget):
+# 2. Сборка окна
+
+
+class Window(QtWidgets.QWidget):
+    """Главное окно. Session хранит значения, Bridge обслуживает COM-порт."""
+
     def __init__(self, args):
+        """Загрузить настройки из args.config и запустить опрос событий интерфейса."""
         super().__init__()
         self.args = args
         self.session = Session(args.config)
         self.bridge = None
-        self.connected = self.locked = self.pending = self.closing = False
+        self.connected = False  # получили подтверждение от UNO
+        self.locked = False  # подтверждённое состояние Lock
+        self.pending = False  # ждём подтверждения нажатия Lock
+        self.closing = False  # закрываем окно после завершения потока
         self.count = 0
         self.fields = {}
+        self.build_layout()
+        self.ticker = QtCore.QTimer(self)
+        self.ticker.timeout.connect(self.receive)
+        self.ticker.start(UI_POLL_MS)
+        self.controls()
+        self.resize(600, self.sizeHint().height())
+        self.connect_btn.setFocus()
+
+    def build_layout(self):
+        """Собрать блоки сверху вниз в том же порядке, что и на экране."""
         self.setObjectName("main")
         self.setWindowTitle("AtomPI  ·  Atoms number stabilization")
         self.setMinimumWidth(570)
-        layout = W.QVBoxLayout(self)
+        layout = QtWidgets.QVBoxLayout(self)
         layout.setContentsMargins(19, 16, 19, 14)
         layout.setSpacing(11)
-        header = W.QHBoxLayout()
+        layout.addLayout(self.build_header())
+        layout.addWidget(self.build_connection())
+        layout.addWidget(self.build_monitor())
+        layout.addWidget(self.build_base())
+        layout.addWidget(self.build_pi())
+        self.add_footer(layout)
+
+    def build_header(self):
+        """Заголовок и текущий режим подключения."""
+        header = QtWidgets.QHBoxLayout()
         header.addWidget(label("Atoms number stabilization", "title"))
         self.mode = label("Disconnected", "mode")
         header.addStretch()
         header.addWidget(self.mode)
-        layout.addLayout(header)
+        return header
 
+    def build_connection(self):
+        """Выбор порта и кнопка подключения."""
         link, row = card()
         row.addWidget(label("COM port"), 0, 0)
         self.port = Ports()
@@ -97,18 +143,20 @@ class Window(W.QWidget):
         self.port.setToolTip("Select the UNO port or use auto detection")
         row.addWidget(self.port, 0, 1)
         row.setColumnStretch(1, 1)
-        self.connect_btn = W.QPushButton("Connect")
+        self.connect_btn = QtWidgets.QPushButton("Connect")
         self.connect_btn.setObjectName("connect")
         self.connect_btn.setMinimumWidth(125)
         self.connect_btn.clicked.connect(self.toggle_connect)
         row.addWidget(self.connect_btn, 0, 2)
-        layout.addWidget(link)
+        return link
 
+    def build_monitor(self):
+        """Последнее N, число принятых кадров и подтверждённый код D9."""
         live, group = card()
         self.atoms = label("—", "number")
         self.pwm = label("—", "number")
         self.count_text = label("Frames  0")
-        self.gauge = W.QProgressBar()
+        self.gauge = QtWidgets.QProgressBar()
         self.gauge.setRange(0, 255)
         self.gauge.setValue(0)
         self.gauge.setTextVisible(False)
@@ -120,65 +168,78 @@ class Window(W.QWidget):
         group.addWidget(self.pwm, 1, 1)
         group.addWidget(self.count_text, 2, 0)
         group.addWidget(self.gauge, 2, 1)
-        layout.addWidget(live)
+        return live
 
+    def build_base(self):
+        """Поле ручного ШИМ, которым задаётся начальное значение интегратора."""
         base_box, base_row = card()
         base_row.addWidget(label("Base  ·  0–255", "heading"), 0, 0)
         base_row.addWidget(label("Manual PWM  ·  Saved on exit"), 1, 0)
         base_row.setColumnStretch(0, 1)
         base_row.setColumnStretch(1, 1)
-        self.base = self.field("base", "Integer from 0 to 255. Press Enter or move the pointer out of the field to apply.")
+        self.base = self.field(
+            "base",
+            "Integer from 0 to 255. Press Enter or move the pointer out of the field to apply.",
+        )
         base_row.addWidget(self.base, 0, 1, 2, 1)
-        layout.addWidget(base_box)
+        return base_box
 
+    def build_pi(self):
+        """Кнопка Lock, четыре параметра и подсказка об отложенных правках."""
         pi_box, pi = card()
         pi.addWidget(label("PI controller", "heading"), 0, 0, 1, 2)
-        self.lock_btn = W.QPushButton("Lock")
+        self.lock_btn = QtWidgets.QPushButton("Lock")
         self.lock_btn.setObjectName("lock")
         self.lock_btn.setCheckable(True)
         self.lock_btn.setMinimumWidth(125)
         self.lock_btn.clicked.connect(self.toggle_lock)
         self.lock_btn.setToolTip("Enable PI control or return to Base")
         pi.addWidget(self.lock_btn, 0, 3)
-        items = [("target", "Set Point", "Target atom count"),
-                 ("timeout_ms", "Timeout, ms", "Maximum gap between measurements while locked (100–60000 ms)"),
-                 ("kp", "Kp", "PWM counts per atom"),
-                 ("ki", "Ki", "PWM counts per atom per frame")]
+        items = [
+            ("target", "Set Point", "Target atom count"),
+            (
+                "timeout_ms",
+                "Timeout, ms",
+                "Maximum gap between measurements while locked (100–60000 ms)",
+            ),
+            ("kp", "Kp", "PWM counts per atom"),
+            ("ki", "Ki", "PWM counts per atom per frame"),
+        ]
         self.tips = {key: tip for key, _, tip in items}
         for i, (name, title, tip) in enumerate(items):
             r, c = i // 2 + 1, (i % 2) * 2
             pi.addWidget(label(title), r, c)
-            pi.addWidget(self.field(name, tip), r, c+1)
-            pi.setColumnStretch(c+1, 1)
+            pi.addWidget(self.field(name, tip), r, c + 1)
+            pi.setColumnStretch(c + 1, 1)
         self.queue_note = label("")
         self.queue_note.setStyleSheet("color: #915602; font-size: 13px;")
         self.queue_note.setWordWrap(True)
         self.queue_note.hide()
         pi.addWidget(self.queue_note, 3, 0, 1, 4)
-        layout.addWidget(pi_box)
+        return pi_box
 
+    def add_footer(self, layout):
+        """Добавить в layout сообщение о состоянии и путь к файлу измерений."""
         self.note = label("Connect to the UNO to read measurements.")
         self.note.setWordWrap(True)
         self.note.setMinimumHeight(20)
         layout.addWidget(self.note)
-        file_info = label("Input file   ·   " + args.file.name)
-        file_info.setTextInteractionFlags(C.Qt.TextSelectableByMouse)
+        file_info = label("Input file   ·   " + self.args.file.name)
+        file_info.setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse)
         file_info.setWordWrap(True)
-        file_info.setToolTip(str(args.file))
-        file_info.setSizePolicy(W.QSizePolicy.Ignored, W.QSizePolicy.Preferred)
+        file_info.setToolTip(str(self.args.file))
+        file_info.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Preferred)
         layout.addWidget(file_info)
-        self.ticker = C.QTimer(self)
-        self.ticker.timeout.connect(self.receive)
-        self.ticker.start(30)
-        self.controls()
-        self.resize(600, self.sizeHint().height())
-        self.connect_btn.setFocus()
+
+    # 3. Настройки и подтверждение ввода
 
     @property
     def cfg(self):
+        """Настройки текущего опыта без ожидающих применения правок."""
         return self.session.active
 
     def show_drafts(self, restore=False):
+        """Подсветить отложенные поля. При restore заполнить их активными значениями."""
         drafts = self.session.queued
         for key in PI_FIELDS:
             field = self.fields[key]
@@ -195,11 +256,13 @@ class Window(W.QWidget):
         self.queue_note.setVisible(bool(drafts))
 
     def discard_drafts(self):
+        """Отменить неподтверждённые правки при разрыве связи или ошибке записи."""
         self.session.queued.clear()
         self.show_drafts(restore=True)
 
     def field(self, key, tip):
-        entry = W.QLineEdit(number(getattr(self.cfg, key)))
+        """Связать поле настройки key с правилами ввода и подсказкой tip."""
+        entry = QtWidgets.QLineEdit(number(getattr(self.cfg, key)))
         entry.setToolTip(tip)
         entry.setMinimumWidth(106)
         if key == "base":
@@ -211,36 +274,35 @@ class Window(W.QWidget):
         return entry
 
     def msg(self, text, error=False):
+        """Вывести строку состояния text, выделив ошибку цветом при error=True."""
         self.note.setText(text)
         self.note.setStyleSheet("color: #ac3729" if error else "color: #475f71")
 
     def eventFilter(self, source, event):
-        # Leaving with the mouse confirms a complete edit. Typing never sends PWM.
+        """Обработать уход мыши из Base, передать остальные события механизму Qt."""
+        # Набор цифр и пауза между ними не должны менять яркость.
         if source is getattr(self, "base", None) and source.isEnabled() and source.isModified():
-            if event.type() == C.QEvent.Leave or (
-                event.type() == C.QEvent.FocusOut and event.reason() == C.Qt.MouseFocusReason
-            ):
+            mouse_left = event.type() == QtCore.QEvent.Leave
+            clicked_elsewhere = (
+                event.type() == QtCore.QEvent.FocusOut
+                and event.reason() == QtCore.Qt.MouseFocusReason
+            )
+            if mouse_left or clicked_elsewhere:
                 self.commit("base")
         return super().eventFilter(source, event)
 
     def commit(self, key):
+        """Проверить ввод для key и применить или отложить его. Вернуть признак успеха."""
         if self.pending or (key == "base" and self.locked):
             return False
         field = self.fields[key]
         try:
-            raw = field.text().strip().replace(",", ".")
-            value = int(raw) if key in ("base", "timeout_ms") else float(raw)
+            value = parse_setting(key, field.text())
             if self.locked:
                 self.session.stage(**{key: value})
                 self.show_drafts()
             elif value != getattr(self.cfg, key):
-                cfg = self.session.apply(**{key: value})
-                if self.connected and not self.bridge.halt.is_set():
-                    self.bridge.commands.put(("cfg", cfg))
-                elif key == "base":
-                    self.msg("Base updated. It will be saved on exit.")
-                else:
-                    self.msg("Settings saved.")
+                self.apply_field(key, value)
             field.setModified(False)
             return True
         except (ValueError, OverflowError, OSError) as exc:
@@ -249,7 +311,20 @@ class Window(W.QWidget):
             self.msg(f"Value not applied. {exc}", True)
             return False
 
+    def apply_field(self, key, value):
+        """Обновить параметр при снятом Lock. При подключении передать набор на UNO."""
+        settings = self.session.apply(**{key: value})
+        if self.connected and not self.bridge.halt.is_set():
+            self.bridge.configure(settings)
+        elif key == "base":
+            self.msg("Base updated. It will be saved on exit.")
+        else:
+            self.msg("Settings saved.")
+
+    # 4. Подключение и переключение режима
+
     def controls(self):
+        """Обновить доступность кнопок и полей, пока плате отправляются команды."""
         busy = self.bridge is not None and not self.connected
         self.port.setEnabled(self.bridge is None)
         self.connect_btn.setEnabled(not busy and not self.pending)
@@ -260,6 +335,7 @@ class Window(W.QWidget):
             field.setEnabled(not busy and not self.pending and (key != "base" or not self.locked))
 
     def toggle_connect(self):
+        """Запустить поток с выбранным портом или запросить остановку текущего."""
         if self.bridge is not None:
             self.stop()
             return
@@ -280,23 +356,28 @@ class Window(W.QWidget):
         self.bridge.start()
 
     def toggle_lock(self):
+        """Завершить ввод параметров ПИ и запросить смену режима на плате."""
         for key in PI_FIELDS:
             if self.fields[key].isModified():
                 self.commit(key)
-        # A keyboard-only focus change cannot silently confirm an unfinished edit.
+        # Переключение с клавиатуры не подтверждает незавершённый ввод Base.
         if self.base.isModified():
             self.base.setText(number(self.cfg.base))
         self.pending = True
         self.controls()
-        self.bridge.commands.put(("lock", not self.locked))
+        self.bridge.set_lock(not self.locked)
 
     def stop(self):
+        """Попросить поток отправить STOP и освободить порт."""
         self.connected = False
         self.bridge.halt.set()
         self.controls()
         self.mode.setText("Disconnecting…")
 
-    def show_state(self, state, first=False):
+    # 5. Ответы Arduino и завершение работы
+
+    def show_state(self, state: State, first=False):
+        """Отобразить состояние UNO. При first показать начало нового цикла ПИ."""
         self.locked = state.locked
         self.pwm.setText(str(state.pwm))
         self.gauge.setValue(state.pwm)
@@ -304,7 +385,10 @@ class Window(W.QWidget):
         view = {
             "BASE": ("Base", "Manual mode. PWM follows Base."),
             "ARMED": ("Lock", "Waiting for the first frame. PWM is set to Base."),
-            "PI": ("Lock", "First frame. Integral initialized to Base." if first else "PI control active."),
+            "PI": (
+                "Lock",
+                "First frame. Integral initialized to Base." if first else "PI control active.",
+            ),
             "TIMEOUT": ("Lock · Timeout", "No recent measurements. PWM is off."),
         }
         title, note = view[state.mode]
@@ -314,81 +398,108 @@ class Window(W.QWidget):
         self.controls()
 
     def receive(self):
+        """Вызов по таймеру Qt. Прочитать готовые события без ожидания Serial."""
         while self.bridge is not None:
             try:
                 kind, data = self.bridge.events.get_nowait()
             except queue.Empty:
-                break
-            if kind == "closed":
-                self.bridge = None
-                self.discard_drafts()
-                self.connected = self.locked = self.pending = False
-                self.mode.setText("Disconnected")
-                self.mode.setStyleSheet("")
-                self.pwm.setText("—")
-                self.pwm.setToolTip("")
-                self.gauge.setValue(0)
-                self.msg(data or "Port closed. PWM is off.", bool(data))
-                self.controls()
-                if self.closing:
-                    self.close()
                 return
-            if self.bridge.halt.is_set():
-                continue
-            if kind == "notice":
-                self.msg(data, True)
-                continue
-            if kind == "connected":
-                self.real_port, data = data
-                self.connected = True
-            elif kind == "lock":
-                self.pending = False
-                # LOCK 0 must be acknowledged before any deferred CFG is sent.
-                if not data.locked and self.session.queued:
-                    try:
-                        cfg = self.session.unlock_confirmed()
-                    except OSError as exc:
-                        self.discard_drafts()
-                        W.QMessageBox.warning(self, "Settings unchanged", str(exc))
-                    else:
-                        self.bridge.commands.put(("cfg", cfg))
-                        self.show_drafts(restore=True)
-            elif kind == "sample":
-                n, data = data
-                self.atoms.setText(f"{n:,.10g}".replace(",", " "))
-                self.count += 1
-                self.count_text.setText(f"Frames  {self.count}")
-            self.show_state(data, kind == "sample" and data.dt == 0)
-            if self.closing and not self.pending:
-                self.stop()
+
+            if kind == "closed":
+                self.on_disconnected(data)
+                return
+            if not self.bridge.halt.is_set():
+                self.handle_event(kind, data)
+
+    def handle_event(self, kind, data):
+        """Разобрать одно сообщение потока, затем показать подтверждённый режим."""
+        if kind == "notice":
+            self.msg(data, True)
+            return
+
+        if kind == "connected":
+            self.real_port, state = data
+            self.connected = True
+        elif kind == "sample":
+            atom_count, state = data
+            self.atoms.setText(f"{atom_count:,.10g}".replace(",", " "))
+            self.count += 1
+            self.count_text.setText(f"Frames  {self.count}")
+        else:
+            # Ответы на LOCK, CFG и PING содержат только объект State.
+            state = data
+
+        if kind == "lock":
+            self.on_lock_confirmed(state)
+
+        self.show_state(state, first=(kind == "sample" and state.dt == 0))
+        if self.closing and not self.pending:
+            self.stop()
+
+    def on_lock_confirmed(self, state: State):
+        """Ожидать подтверждение LOCK 0 до записи отложенных правок в JSON."""
+        self.pending = False
+        if state.locked or not self.session.queued:
+            return
+
+        try:
+            settings = self.session.unlock_confirmed()
+        except OSError as exc:
+            self.discard_drafts()
+            QtWidgets.QMessageBox.warning(self, "Settings unchanged", str(exc))
+            return
+
+        self.bridge.configure(settings)
+        self.show_drafts(restore=True)
+
+    def on_disconnected(self, error):
+        """Сбросить состояние окна после закрытия порта. При сбое показать причину."""
+        self.bridge = None
+        self.discard_drafts()
+        self.connected = self.locked = self.pending = False
+        self.mode.setText("Disconnected")
+        self.mode.setStyleSheet("")
+        self.pwm.setText("—")
+        self.pwm.setToolTip("")
+        self.gauge.setValue(0)
+        self.msg(error or "Port closed. PWM is off.", bool(error))
+        self.controls()
+        if self.closing:
+            self.close()
 
     def closeEvent(self, event):
-        if self.bridge is None:
-            try:
-                self.session.finish()
-            except OSError as exc:
-                self.closing = False
-                W.QMessageBox.warning(self, "Could not save Base", str(exc))
-                event.ignore()
-                return
-            event.accept()
-        else:
+        """При запросе закрытия окна сначала дождаться остановки платы и сохранить Base."""
+        # После STOP поток пришлёт closed. Тогда on_disconnected снова вызовет close().
+        if self.bridge is not None:
             self.closing = True
             if not self.pending:
                 self.stop()
             event.ignore()
+            return
+
+        try:
+            self.session.finish()
+        except OSError as exc:
+            self.closing = False
+            QtWidgets.QMessageBox.warning(self, "Could not save Base", str(exc))
+            event.ignore()
+            return
+        event.accept()
 
 
 def launch(args):
-    W.QApplication.setAttribute(C.Qt.AA_EnableHighDpiScaling)
-    app = W.QApplication(sys.argv[:1])
+    """Запустить цикл Qt с параметрами командной строки args и вернуть код выхода."""
+    QtWidgets.QApplication.setAttribute(QtCore.Qt.AA_EnableHighDpiScaling)
+    app = QtWidgets.QApplication(sys.argv[:1])
     app.setStyle("Fusion")
-    app.setFont(G.QFont("Segoe UI", 10))
+    app.setFont(QtGui.QFont("Segoe UI", 10))
     app.setStyleSheet(STYLE)
     try:
         window = Window(args)
     except Exception as exc:
-        W.QMessageBox.critical(None, "AtomPI", f"Could not load settings from {args.config}\n{exc}")
+        QtWidgets.QMessageBox.critical(
+            None, "AtomPI", f"Could not load settings from {args.config}\n{exc}"
+        )
         return 1
     window.show()
     return app.exec_()
