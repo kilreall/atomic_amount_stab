@@ -1,10 +1,4 @@
-"""Связь обработчика КГ с UNO R3. Python 3.8+, python -m pip install pyserial.
-
-Перед циклом: led = AtomPID()
-После каждого нового измерения: state = led.send_atoms(N)
-При выходе в finally: led.close()
-Вместо явного close() можно использовать with AtomPID() as led.
-"""
+"""Обмен с UNO R3. Этот модуль нужен только программе arduino_bridge.py."""
 import argparse
 import json
 import math
@@ -38,7 +32,7 @@ def _number(value, name):
     return x
 
 
-def _config(text):
+def parse_config(text):
     cfg = json.loads(text)
     keys = set(FIELDS) | {"port", "timeout_ms"}
     if not isinstance(cfg, dict) or set(cfg) != keys:
@@ -72,7 +66,7 @@ class AtomPID:
     def __init__(self, config_path=DEFAULT_CONFIG):
         self.path = Path(config_path)
         self._text = self.path.read_text(encoding="utf-8-sig")
-        self._cfg = _config(self._text)
+        self._cfg = parse_config(self._text)
         self._seq = 0
         self.port = _port(self._cfg["port"])
         self._link = serial.Serial(self.port, 115200, timeout=0.15, write_timeout=0.15)
@@ -105,24 +99,29 @@ class AtomPID:
         values = " ".join(format(cfg[key], ".9g") for key in FIELDS)
         self._request(f"CFG {values} {cfg['timeout_ms']}", "OK CFG")
 
-    def _reload(self):
+    @property
+    def timeout_ms(self):
+        return self._cfg["timeout_ms"]
+
+    def reload_settings(self):
         # Обычное сохранение без изменения значений не сбрасывает интегратор.
         text = self.path.read_text(encoding="utf-8-sig")
         if text == self._text:
-            return
-        cfg = _config(text)
+            return False
+        cfg = parse_config(text)
         if cfg["port"] != self._cfg["port"]:
             raise ValueError("После изменения port создайте новое подключение AtomPID")
-        if cfg != self._cfg:
+        changed = cfg != self._cfg
+        if changed:
             self._configure(cfg)
             self._cfg = cfg
         self._text = text
+        return changed
 
     def send_atoms(self, N):
         """Отправить одно новое достоверное измерение. Возвращает Reply(pwm, dt_ms)."""
         try:
             n = _number(N, "N")
-            self._reload()
             self._seq = (self._seq + 1) % 60001
             reply = self._request(f"N {self._seq} {n:.9g}").split()
             if len(reply) != 5 or reply[:3] != ["OK", "N", str(self._seq)]:
