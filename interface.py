@@ -78,24 +78,24 @@ class Window(W.QWidget):
         self.count = 0
         self.fields = {}
         self.setObjectName("main")
-        self.setWindowTitle("AtomPI  ·  Стабилизация числа атомов")
+        self.setWindowTitle("AtomPI  ·  Atoms number stabilization")
         self.setMinimumWidth(570)
         layout = W.QVBoxLayout(self)
         layout.setContentsMargins(19, 16, 19, 14)
         layout.setSpacing(11)
         header = W.QHBoxLayout()
-        header.addWidget(label("Число атомов", "title"))
-        self.mode = label("Отключено", "mode")
+        header.addWidget(label("Atoms number stabilization", "title"))
+        self.mode = label("Disconnected", "mode")
         header.addStretch()
         header.addWidget(self.mode)
         layout.addLayout(header)
 
         link, row = card()
-        row.addWidget(label("COM-порт"), 0, 0)
+        row.addWidget(label("COM port"), 0, 0)
         self.port = Ports()
         self.port.setEditable(True)
         self.port.setEditText(self.cfg.port)
-        self.port.setToolTip("Выберите порт UNO или оставьте auto")
+        self.port.setToolTip("Select the UNO port or use auto detection")
         row.addWidget(self.port, 0, 1)
         row.setColumnStretch(1, 1)
         self.connect_btn = W.QPushButton("Connect")
@@ -108,13 +108,13 @@ class Window(W.QWidget):
         live, group = card()
         self.atoms = label("—", "number")
         self.pwm = label("—", "number")
-        self.count_text = label("Кадров  0")
+        self.count_text = label("Frames  0")
         self.gauge = W.QProgressBar()
         self.gauge.setRange(0, 255)
         self.gauge.setValue(0)
         self.gauge.setTextVisible(False)
         self.gauge.setFixedHeight(7)
-        for i, caption in enumerate(("Последнее N", "ШИМ на D9")):
+        for i, caption in enumerate(("Atom count", "PWM on D9")):
             group.addWidget(label(caption), 0, i)
             group.setColumnStretch(i, 1)
         group.addWidget(self.atoms, 1, 0)
@@ -125,26 +125,26 @@ class Window(W.QWidget):
 
         base_box, base_row = card()
         base_row.addWidget(label("Base, %", "heading"), 0, 0)
-        base_row.addWidget(label("Ручной режим и старт ПИ"), 1, 0)
+        base_row.addWidget(label("Manual PWM and initial integral"), 1, 0)
         base_row.setColumnStretch(0, 1)
         base_row.setColumnStretch(1, 1)
-        self.base = self.field("base", "Заполнение ШИМ 0–100 %. Применяется при вводе")
+        self.base = self.field("base", "0–100%. Press Enter or move the pointer out of the field to apply.")
         base_row.addWidget(self.base, 0, 1, 2, 1)
         layout.addWidget(base_box)
 
         pi_box, pi = card()
-        pi.addWidget(label("ПИ-регулятор", "heading"), 0, 0, 1, 2)
+        pi.addWidget(label("PI controller", "heading"), 0, 0, 1, 2)
         self.lock_btn = W.QPushButton("Lock")
         self.lock_btn.setObjectName("lock")
         self.lock_btn.setCheckable(True)
         self.lock_btn.setMinimumWidth(125)
         self.lock_btn.clicked.connect(self.toggle_lock)
-        self.lock_btn.setToolTip("Включить ПИ или вернуться к Base")
+        self.lock_btn.setToolTip("Enable PI control or return to Base")
         pi.addWidget(self.lock_btn, 0, 3)
-        items = [("target", "Уставка N", "Целевое число атомов"),
-                 ("timeout_ms", "Timeout, мс", "Пауза в измерениях при Lock, 100–60000 мс"),
-                 ("kp", "Kp", "Процентные пункты ШИМ на атом"),
-                 ("ki", "Ki", "Приращение на кадр в процентных пунктах ШИМ на атом")]
+        items = [("target", "Set Point", "Target atom count"),
+                 ("timeout_ms", "Timeout, ms", "Maximum gap between measurements while locked (100–60000 ms)"),
+                 ("kp", "Kp", "PWM percentage points per atom"),
+                 ("ki", "Ki", "PWM percentage points per atom per frame")]
         for i, (name, title, tip) in enumerate(items):
             r, c = i // 2 + 1, (i % 2) * 2
             pi.addWidget(label(title), r, c)
@@ -152,20 +152,16 @@ class Window(W.QWidget):
             pi.setColumnStretch(c+1, 1)
         layout.addWidget(pi_box)
 
-        self.note = label("Подключите UNO для чтения измерений")
+        self.note = label("Connect to the UNO to read measurements.")
         self.note.setWordWrap(True)
         self.note.setMinimumHeight(20)
         layout.addWidget(self.note)
-        file_info = label("Файл обмена   ·   " + args.file.name)
+        file_info = label("Input file   ·   " + args.file.name)
         file_info.setTextInteractionFlags(C.Qt.TextSelectableByMouse)
         file_info.setWordWrap(True)
         file_info.setToolTip(str(args.file))
         file_info.setSizePolicy(W.QSizePolicy.Ignored, W.QSizePolicy.Preferred)
         layout.addWidget(file_info)
-        self.debounce = C.QTimer(self)
-        self.debounce.setSingleShot(True)
-        self.debounce.timeout.connect(lambda: self.commit("base", quiet=True))
-        self.base.textEdited.connect(lambda _: self.debounce.start(180))
         self.ticker = C.QTimer(self)
         self.ticker.timeout.connect(self.receive)
         self.ticker.start(30)
@@ -177,7 +173,11 @@ class Window(W.QWidget):
         entry = W.QLineEdit(number(getattr(self.cfg, key)))
         entry.setToolTip(tip)
         entry.setMinimumWidth(106)
-        entry.editingFinished.connect(lambda k=key: self.commit(k))
+        if key == "base":
+            entry.returnPressed.connect(lambda: self.commit("base"))
+            entry.installEventFilter(self)
+        else:
+            entry.editingFinished.connect(lambda k=key: self.commit(k))
         self.fields[key] = entry
         return entry
 
@@ -185,11 +185,18 @@ class Window(W.QWidget):
         self.note.setText(text)
         self.note.setStyleSheet("color: #ac3729" if error else "color: #475f71")
 
-    def commit(self, key, quiet=False):
-        if key == "base":
-            self.debounce.stop()
-            if self.locked or self.pending:
-                return True
+    def eventFilter(self, source, event):
+        # Leaving with the mouse confirms a complete edit. Typing never sends PWM.
+        if source is getattr(self, "base", None) and source.isEnabled() and source.isModified():
+            if event.type() == C.QEvent.Leave or (
+                event.type() == C.QEvent.FocusOut and event.reason() == C.Qt.MouseFocusReason
+            ):
+                self.commit("base")
+        return super().eventFilter(source, event)
+
+    def commit(self, key):
+        if key == "base" and (self.locked or self.pending):
+            return False
         field = self.fields[key]
         try:
             raw = field.text().strip().replace(",", ".")
@@ -201,12 +208,12 @@ class Window(W.QWidget):
                 if self.connected and not self.bridge.halt.is_set():
                     self.bridge.commands.put(("cfg", cfg))
                 else:
-                    self.msg("Настройки сохранены")
+                    self.msg("Settings saved.")
+            field.setModified(False)
             return True
         except (ValueError, OverflowError, OSError) as exc:
-            if not quiet:
-                field.setText(number(getattr(self.cfg, key)))
-                self.msg(f"Значение не применено. {exc}", True)
+            field.setText(number(getattr(self.cfg, key)))
+            self.msg(f"Value not applied. {exc}", True)
             return False
 
     def controls(self):
@@ -230,16 +237,21 @@ class Window(W.QWidget):
             self.msg(str(exc), True)
             return
         self.cfg = cfg
+        if self.base.isModified():
+            self.base.setText(number(self.cfg.base))
         self.count = 0
-        self.count_text.setText("Кадров  0")
+        self.count_text.setText("Frames  0")
         self.atoms.setText("—")
         self.bridge = Bridge(cfg, self.args.file, self.args.poll_ms, self.args.max_age_ms)
-        self.mode.setText("Подключение…")
-        self.msg("Ожидание ответа UNO")
+        self.mode.setText("Connecting…")
+        self.msg("Waiting for the UNO to respond…")
         self.controls()
         self.bridge.start()
 
     def toggle_lock(self):
+        # A keyboard-only focus change cannot silently confirm an unfinished edit.
+        if self.base.isModified():
+            self.base.setText(number(self.cfg.base))
         self.pending = True
         self.controls()
         self.bridge.commands.put(("lock", not self.locked))
@@ -248,18 +260,18 @@ class Window(W.QWidget):
         self.connected = False
         self.bridge.halt.set()
         self.controls()
-        self.mode.setText("Отключение…")
+        self.mode.setText("Disconnecting…")
 
     def show_state(self, state, first=False):
         self.locked = state.locked
         self.pwm.setText(f"{100 * state.pwm / 255:.2f} %")
         self.gauge.setValue(state.pwm)
-        self.pwm.setToolTip(f"Код ШИМ {state.pwm} / 255")
+        self.pwm.setToolTip(f"PWM code {state.pwm} / 255")
         view = {
-            "BASE": ("Base", "Ручной режим. Измерения не меняют ШИМ"),
-            "ARMED": ("Lock", "Ожидание первого кадра. ШИМ равен Base"),
-            "PI": ("Lock", "Первый кадр. ШИМ равен Base" if first else "ПИ включён"),
-            "TIMEOUT": ("Lock · Timeout", "Нет свежих данных. ШИМ обнулён"),
+            "BASE": ("Base", "Manual mode. PWM follows Base."),
+            "ARMED": ("Lock", "Waiting for the first frame. PWM is set to Base."),
+            "PI": ("Lock", "First frame. Integral initialized to Base." if first else "PI control active."),
+            "TIMEOUT": ("Lock · Timeout", "No recent measurements. PWM is off."),
         }
         title, note = view[state.mode]
         self.mode.setText(f"{self.real_port}   ·   {title}")
@@ -276,12 +288,12 @@ class Window(W.QWidget):
             if kind == "closed":
                 self.bridge = None
                 self.connected = self.locked = self.pending = False
-                self.mode.setText("Отключено")
+                self.mode.setText("Disconnected")
                 self.mode.setStyleSheet("")
                 self.pwm.setText("—")
                 self.pwm.setToolTip("")
                 self.gauge.setValue(0)
-                self.msg(data or "Порт закрыт. ШИМ выключен", bool(data))
+                self.msg(data or "Port closed. PWM is off.", bool(data))
                 self.controls()
                 if self.closing:
                     self.close()
@@ -300,7 +312,7 @@ class Window(W.QWidget):
                 n, data = data
                 self.atoms.setText(f"{n:,.10g}".replace(",", " "))
                 self.count += 1
-                self.count_text.setText(f"Кадров  {self.count}")
+                self.count_text.setText(f"Frames  {self.count}")
             self.show_state(data, kind == "sample" and data.dt == 0)
 
     def closeEvent(self, event):
@@ -321,7 +333,7 @@ def launch(args):
     try:
         window = Window(args)
     except Exception as exc:
-        W.QMessageBox.critical(None, "AtomPI", f"Ошибка параметров {args.config}\n{exc}")
+        W.QMessageBox.critical(None, "AtomPI", f"Could not load settings from {args.config}\n{exc}")
         return 1
     window.show()
     return app.exec_()

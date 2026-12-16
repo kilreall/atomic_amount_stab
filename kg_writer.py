@@ -14,10 +14,10 @@ DEFAULT_FILE = Path(__file__).resolve().with_name("atoms.txt")
 def valid_number(value):
     """Ноль допустим только как реальный результат измерения."""
     if isinstance(value, bool):
-        raise ValueError("Ожидалось число атомов")
+        raise ValueError("Enter a numeric atom count.")
     n = float(value)
     if not math.isfinite(n) or not 0 <= n <= 1e15:
-        raise ValueError("Число атомов должно быть в пределах 0…1e15")
+        raise ValueError("Atom count must be between 0 and 1e15")
     return n
 
 
@@ -51,16 +51,16 @@ def write_atoms(N, path=DEFAULT_FILE):
         atomic_write(path, format(n, ".16g") + "\n")
         return True
     except (ValueError, TypeError, OverflowError, OSError) as exc:
-        warnings.warn(f"КГ: измерение не записано в {path}. {exc}", RuntimeWarning,
+        warnings.warn(f"Could not write measurement to {path}. {exc}", RuntimeWarning,
                       stacklevel=2)
         return False
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Записать одно значение N вручную")
+    parser = argparse.ArgumentParser(description="Write one atom count manually")
     parser.add_argument("N", type=float)
     parser.add_argument("--file", type=Path, default=DEFAULT_FILE)
     args = parser.parse_args()
     if not write_atoms(args.N, args.file):
         raise SystemExit(1)
-    print(f"Записано N = {args.N:.16g} в {args.file.resolve()}")
+    print(f"Wrote N = {args.N:.16g} to {args.file.resolve()}")

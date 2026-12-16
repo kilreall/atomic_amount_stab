@@ -29,12 +29,12 @@ def console(args):
             except queue.Empty:
                 kind = None
             if kind == "closed":
-                print(data or "Отключено")
+                print(data or "Disconnected")
                 return int(bool(data))
             if kind == "connected":
                 port, data = data
                 connected = True
-                print(port, "Команды: lock, unlock, base 10, reload, q", flush=True)
+                print(port, "Commands  lock, unlock, base 10, reload, q", flush=True)
                 threading.Thread(target=keyboard, daemon=True).start()
             if kind == "notice":
                 print(data)
@@ -59,7 +59,7 @@ def console(args):
                     candidate = (Settings.read(args.config) if cmd == "reload" else
                                  replace(cfg, base=float(cmd.split()[1].replace(",", "."))))
                     if candidate.port != cfg.port or (locked and candidate.base != cfg.base):
-                        raise ValueError("Для Base отожмите Lock. Для смены порта отключитесь.")
+                        raise ValueError("Unlock to change Base. Disconnect to change the port.")
                     candidate.save(args.config)
                     cfg = candidate
                     bridge.commands.put(("cfg", cfg))
@@ -77,7 +77,7 @@ def console(args):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Стабилизация числа атомов • Arduino UNO R3")
+    parser = argparse.ArgumentParser(description="Atoms number stabilization • Arduino UNO R3")
     parser.add_argument("--file", type=Path, default=DEFAULT_FILE)
     parser.add_argument("--config", type=Path, default=CONFIG)
     parser.add_argument("--poll-ms", type=int, default=5)
@@ -86,9 +86,9 @@ def main():
     args = parser.parse_args()
     args.file, args.config = args.file.resolve(), args.config.resolve()
     if args.file.suffix.lower() != ".txt" or args.config.suffix.lower() != ".json":
-        parser.error("Нужны отдельные файлы .txt и .json")
+        parser.error("Select separate .txt and .json files.")
     if min(args.poll_ms, args.max_age_ms) < 1:
-        parser.error("Задайте положительные интервалы")
+        parser.error("Intervals must be positive.")
     if args.console:
         return console(args)
     from interface import launch

@@ -1,4 +1,4 @@
-// UNO R3 | AtomPI v2 | USB Serial 115200 | активный высокий ШИМ D9
+// UNO R3 | AtomPI v3 | USB Serial 115200 | активный высокий ШИМ D9
 // Один новый пакет N соответствует одному шагу. Ki задан на кадр.
 #include <Arduino.h>
 #include <math.h>
@@ -103,18 +103,18 @@ void reply(const char* cmd, uint32_t seq, uint32_t dt) {
 void onSample(float n, uint32_t now, uint32_t* dt) {
   if (mode == BASE) return;  // Только наблюдение.
   if (mode == ARMED || mode == NO_DATA) {
-    integral = 0;
-    output(cfg.base);        // Первый кадр без P и I.
+    integral = cfg.base;     // I1 = Base, только при старте или после тайм-аута.
+    output(integral);        // u1 = I1, без пропорционального скачка.
     mode = ACTIVE;
   } else {
     *dt = now - lastSample;  // Используется только для индикации.
     float error = cfg.target - n;
     float p = cfg.kp * error;
     // Ограничиваем приращение интеграла в насыщении. Обратный ход разрешён.
-    float u = cfg.base + p + integral;
+    float u = p + integral;
     float step = cfg.ki * error;
     integral += fminf(fmaxf(step, fminf(0.0f, -u)), fmaxf(0.0f, 100.0f - u));
-    output(cfg.base + p + integral);
+    output(p + integral);
   }
   lastSample = now;
 }
@@ -131,7 +131,7 @@ void handleLine() {
     shutdownPI();
     sessionOpen = true;
     lastLink = millis();
-    Serial.println(F("OK ATOMPI 2"));
+    Serial.println(F("OK ATOMPI 3"));
     return;
   }
   uint32_t now = millis();
@@ -153,7 +153,7 @@ void handleLine() {
       mode = BASE;
       output(cfg.base);
     } else {
-      if (cfg.ki == 0) integral = 0;
+      // При Ki = 0 интегратор хранит своё значение. CFG его не сбрасывает.
       watchdog(now);          // Настройки не продлевают срок измерения.
     }
   } else if (mode == OFF) {
@@ -168,8 +168,8 @@ void handleLine() {
     } else if (mode == BASE) {
       mode = ARMED;
       lastSample = now;
-      integral = 0;
-      output(cfg.base);
+      integral = cfg.base;
+      output(integral);
     }
   } else if (!strcmp(cmd, "N")) {
     float n;
@@ -186,7 +186,7 @@ void setup() {
   pinMode(LED_PIN, OUTPUT);
   shutdownPI();
   Serial.begin(115200);
-  Serial.println(F("READY ATOMPI 2"));
+  Serial.println(F("READY ATOMPI 3"));
 }
 
 void loop() {

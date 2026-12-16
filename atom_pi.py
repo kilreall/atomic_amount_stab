@@ -1,4 +1,4 @@
-"""Обмен с AtomPI v2 и чтение атомарно опубликованных измерений."""
+"""Обмен с AtomPI v3 и чтение атомарно опубликованных измерений."""
 from contextlib import contextmanager
 from dataclasses import dataclass, asdict
 from pathlib import Path
@@ -27,15 +27,15 @@ class Settings:
 
     def __post_init__(self):
         if not isinstance(self.port, str) or not self.port.strip():
-            raise ValueError("Укажите порт или auto")
+            raise ValueError("Enter a port name or auto.")
         for k in ("target", "kp", "ki", "base"):
             v = getattr(self, k)
             if type(v) not in (int, float) or not math.isfinite(v) or not 0 <= v <= 1e15:
-                raise ValueError(f"{k} вне диапазона")
+                raise ValueError(f"{k} is out of range.")
         if self.target <= 0 or self.base > 100:
-            raise ValueError("Уставка должна быть положительной, Base от 0 до 100 %")
+            raise ValueError("Set Point must be positive and Base must be between 0 and 100%.")
         if type(self.timeout_ms) is not int or not 100 <= self.timeout_ms <= 60000:
-            raise ValueError("Timeout от 100 до 60000 мс")
+            raise ValueError("Timeout must be between 100 and 60000 ms.")
 
     @classmethod
     def read(cls, path):
@@ -54,7 +54,7 @@ def resolve_port(name):
     ports = [p.device for p in list_ports.comports()
              if p.vid in (0x2341, 0x2A03) and p.pid in (0x0043, 0x0001)]
     if len(ports) != 1:
-        raise RuntimeError("Выберите COM-порт вручную")
+        raise RuntimeError("Select a COM port manually.")
     return ports[0]
 
 
@@ -84,8 +84,8 @@ class Board:
                 if line.startswith(b"READY"):
                     break
             self.link.reset_input_buffer()
-            if self.request("HELLO") != "OK ATOMPI 2":
-                raise RuntimeError("Загрузите в UNO новую прошивку AtomPI.ino")
+            if self.request("HELLO") != "OK ATOMPI 3":
+                raise RuntimeError("Upload AtomPI.ino v3 to the UNO.")
             return self
         except BaseException:
             self.link.close()
@@ -94,10 +94,10 @@ class Board:
     def request(self, command):
         raw = (command + "\n").encode("ascii")
         if self.link.write(raw) != len(raw):
-            raise OSError("Неполная запись в COM-порт")
+            raise OSError("Incomplete write to the COM port.")
         data = self.link.read_until(size=160)
         if not data.endswith(b"\n"):
-            raise TimeoutError(f"{self.port} не отвечает. Проверьте подключение и AtomPI.ino")
+            raise TimeoutError(f"{self.port} did not respond. Check the connection and AtomPI.ino.")
         return data.decode("ascii").strip()
 
     def send(self, command, seq=0):
@@ -105,10 +105,10 @@ class Board:
         parts = line.split()
         if (len(parts) != 6 or parts[:3] != ["OK", command.split()[0], str(seq)]
                 or parts[3] not in ("BASE", "ARMED", "PI", "TIMEOUT")):
-            raise RuntimeError(f"Ответ Arduino — {line!r}")
+            raise RuntimeError(f"Arduino response {line!r}")
         result = State(parts[3], int(parts[4]), int(parts[5]))
         if not 0 <= result.pwm <= 255 or not 0 <= result.dt <= 60000:
-            raise RuntimeError(f"Некорректный ответ — {line!r}")
+            raise RuntimeError(f"Invalid response {line!r}")
         return result
 
     def sample(self, n):
@@ -118,7 +118,7 @@ class Board:
     def __exit__(self, exc_type, exc, tb):
         try:
             if self.request("STOP") != "OK STOP":
-                raise RuntimeError("Arduino не подтвердила STOP")
+                raise RuntimeError("Arduino did not confirm STOP.")
         except Exception:
             if exc_type is None:
                 raise
@@ -140,7 +140,7 @@ def only_reader(path):
                 import fcntl
                 fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError as exc:
-            raise RuntimeError(f"Файл занят другой программой связи или недоступен. {path}") from exc
+            raise RuntimeError(f"Another process is using the file or access is denied. {path}") from exc
         yield
 
 
@@ -168,7 +168,7 @@ def claim(path, pending):
 
 def read_value(pending):
     if pending.stat().st_size > 128:
-        raise ValueError("В файле ожидается одно число")
+        raise ValueError("The file must contain one number.")
     return valid_number(pending.read_text(encoding="utf-8-sig").strip())
 
 
@@ -202,7 +202,7 @@ class Bridge(threading.Thread):
             os.replace(pending, self.path.with_name(self.path.name + ".unconfirmed"))
         state = board.send(self.cfg.serial_line())
         if state.mode != "BASE":
-            raise RuntimeError("Arduino не перешла в режим Base")
+            raise RuntimeError("Arduino failed to enter Base mode.")
         ready_ns = time.time_ns()
         self.events.put(("connected", (board.port, state)))
         next_ping = time.monotonic() + .10
@@ -215,15 +215,15 @@ class Bridge(threading.Thread):
                 if action == "lock":
                     state = board.send("LOCK 1" if value else "LOCK 0")
                     if state.locked != value:
-                        raise RuntimeError("Arduino не подтвердила режим Lock")
+                        raise RuntimeError("Arduino did not confirm the requested Lock state.")
                     ready_ns = time.time_ns()
                 elif action == "cfg":
                     if value.port != self.cfg.port:
-                        raise ValueError("Для смены порта отключитесь от платы")
+                        raise ValueError("Disconnect before changing the port.")
                     state = board.send(value.serial_line())
                     self.cfg = value
                 else:
-                    raise RuntimeError("Неизвестная команда")
+                    raise RuntimeError("Unknown command.")
                 self.events.put((action, state))
                 continue
 
@@ -246,7 +246,7 @@ class Bridge(threading.Thread):
                 n = read_value(pending)
             except (ValueError, OverflowError):
                 pending.unlink()
-                self.events.put(("notice", "Некорректное N. Кадр пропущен"))
+                self.events.put(("notice", "Invalid atom count. Frame skipped."))
                 continue
             if self.halt.is_set():
                 break
