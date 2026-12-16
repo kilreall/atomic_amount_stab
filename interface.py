@@ -1,0 +1,327 @@
+"""Окно AtomPI. Обмен с UNO и чтение файла идут в отдельном потоке."""
+from dataclasses import replace
+import queue
+import sys
+from PyQt5 import QtCore as C, QtWidgets as W, QtGui as G
+from serial.tools import list_ports
+from atom_pi import Settings, Bridge
+
+
+STYLE = """
+QWidget { color: #172f42; font-size: 14px; }
+QWidget#main { background: #eff3f6; }
+QFrame#card { background: white; border: 1px solid #d5dfe6; border-radius: 10px; }
+QLabel { background: transparent; }
+QLabel#title { font-size: 21px; font-weight: 700; }
+QLabel#heading { font-size: 15px; font-weight: 700; }
+QLabel#muted { color: #52697a; font-size: 13px; }
+QLabel#number { font-size: 25px; font-weight: 600; }
+QLabel#mode { font-size: 13px; font-weight: 600; }
+QLineEdit, QComboBox {
+  background: #fbfcfe; border: 1px solid #bdcdd8; border-radius: 5px;
+  min-height: 23px; padding: 5px 8px; selection-background-color: #166695;
+}
+QLineEdit:focus, QComboBox:focus { border: 1px solid #146dba; background: #ffffff; }
+QLineEdit:disabled, QComboBox:disabled { color: #536978; background: #edf2f5; }
+QComboBox QLineEdit { padding: 0; background: transparent; border: 0; }
+QPushButton { background: white; font-weight: 600; color: #204862; padding: 0 15px;
+  border: 1px solid #b4c8d6; border-radius: 6px; min-height: 34px; }
+QPushButton:hover { background: #eff7fc; }
+QPushButton#connect { background: #175f9f; color: white; border-color: #175f9f; }
+QPushButton#connect:hover { background: #114f86; }
+QPushButton#lock:checked { background: #087762; color: white; border-color: #087762; }
+QPushButton:disabled, QPushButton#connect:disabled { background: #e8eef2; color: #8093a0;
+  border-color: #d7e1e8; }
+QProgressBar { background: #e8eff4; border: 0; border-radius: 3px; }
+QProgressBar::chunk { background: #138575; border-radius: 3px; }
+"""
+
+
+def label(text, style="muted"):
+    w = W.QLabel(text)
+    w.setObjectName(style)
+    w.setTextFormat(C.Qt.PlainText)
+    return w
+
+
+def card():
+    frame = W.QFrame()
+    frame.setObjectName("card")
+    box = W.QGridLayout(frame)
+    box.setContentsMargins(16, 13, 16, 14)
+    box.setHorizontalSpacing(14)
+    box.setVerticalSpacing(7)
+    return frame, box
+
+
+def number(v):
+    return f"{v:.12g}"
+
+
+class Ports(W.QComboBox):
+    def showPopup(self):
+        current = self.currentText()
+        ports = ["auto"] + sorted(p.device for p in list_ports.comports())
+        self.clear()
+        self.addItems(ports)
+        self.setCurrentText(current)
+        super().showPopup()
+
+
+class Window(W.QWidget):
+    def __init__(self, args):
+        super().__init__()
+        self.args = args
+        self.cfg = Settings.read(args.config)
+        self.bridge = None
+        self.connected = self.locked = self.pending = self.closing = False
+        self.count = 0
+        self.fields = {}
+        self.setObjectName("main")
+        self.setWindowTitle("AtomPI  ·  Стабилизация числа атомов")
+        self.setMinimumWidth(570)
+        layout = W.QVBoxLayout(self)
+        layout.setContentsMargins(19, 16, 19, 14)
+        layout.setSpacing(11)
+        header = W.QHBoxLayout()
+        header.addWidget(label("Число атомов", "title"))
+        self.mode = label("Отключено", "mode")
+        header.addStretch()
+        header.addWidget(self.mode)
+        layout.addLayout(header)
+
+        link, row = card()
+        row.addWidget(label("COM-порт"), 0, 0)
+        self.port = Ports()
+        self.port.setEditable(True)
+        self.port.setEditText(self.cfg.port)
+        self.port.setToolTip("Выберите порт UNO или оставьте auto")
+        row.addWidget(self.port, 0, 1)
+        row.setColumnStretch(1, 1)
+        self.connect_btn = W.QPushButton("Connect")
+        self.connect_btn.setObjectName("connect")
+        self.connect_btn.setMinimumWidth(125)
+        self.connect_btn.clicked.connect(self.toggle_connect)
+        row.addWidget(self.connect_btn, 0, 2)
+        layout.addWidget(link)
+
+        live, group = card()
+        self.atoms = label("—", "number")
+        self.pwm = label("—", "number")
+        self.count_text = label("Кадров  0")
+        self.gauge = W.QProgressBar()
+        self.gauge.setRange(0, 255)
+        self.gauge.setValue(0)
+        self.gauge.setTextVisible(False)
+        self.gauge.setFixedHeight(7)
+        for i, caption in enumerate(("Последнее N", "ШИМ на D9")):
+            group.addWidget(label(caption), 0, i)
+            group.setColumnStretch(i, 1)
+        group.addWidget(self.atoms, 1, 0)
+        group.addWidget(self.pwm, 1, 1)
+        group.addWidget(self.count_text, 2, 0)
+        group.addWidget(self.gauge, 2, 1)
+        layout.addWidget(live)
+
+        base_box, base_row = card()
+        base_row.addWidget(label("Base, %", "heading"), 0, 0)
+        base_row.addWidget(label("Ручной режим и старт ПИ"), 1, 0)
+        base_row.setColumnStretch(0, 1)
+        base_row.setColumnStretch(1, 1)
+        self.base = self.field("base", "Заполнение ШИМ 0–100 %. Применяется при вводе")
+        base_row.addWidget(self.base, 0, 1, 2, 1)
+        layout.addWidget(base_box)
+
+        pi_box, pi = card()
+        pi.addWidget(label("ПИ-регулятор", "heading"), 0, 0, 1, 2)
+        self.lock_btn = W.QPushButton("Lock")
+        self.lock_btn.setObjectName("lock")
+        self.lock_btn.setCheckable(True)
+        self.lock_btn.setMinimumWidth(125)
+        self.lock_btn.clicked.connect(self.toggle_lock)
+        self.lock_btn.setToolTip("Включить ПИ или вернуться к Base")
+        pi.addWidget(self.lock_btn, 0, 3)
+        items = [("target", "Уставка N", "Целевое число атомов"),
+                 ("timeout_ms", "Timeout, мс", "Пауза в измерениях при Lock, 100–60000 мс"),
+                 ("kp", "Kp", "Процентные пункты ШИМ на атом"),
+                 ("ki", "Ki", "Приращение на кадр в процентных пунктах ШИМ на атом")]
+        for i, (name, title, tip) in enumerate(items):
+            r, c = i // 2 + 1, (i % 2) * 2
+            pi.addWidget(label(title), r, c)
+            pi.addWidget(self.field(name, tip), r, c+1)
+            pi.setColumnStretch(c+1, 1)
+        layout.addWidget(pi_box)
+
+        self.note = label("Подключите UNO для чтения измерений")
+        self.note.setWordWrap(True)
+        self.note.setMinimumHeight(20)
+        layout.addWidget(self.note)
+        file_info = label("Файл обмена   ·   " + args.file.name)
+        file_info.setTextInteractionFlags(C.Qt.TextSelectableByMouse)
+        file_info.setWordWrap(True)
+        file_info.setToolTip(str(args.file))
+        file_info.setSizePolicy(W.QSizePolicy.Ignored, W.QSizePolicy.Preferred)
+        layout.addWidget(file_info)
+        self.debounce = C.QTimer(self)
+        self.debounce.setSingleShot(True)
+        self.debounce.timeout.connect(lambda: self.commit("base", quiet=True))
+        self.base.textEdited.connect(lambda _: self.debounce.start(180))
+        self.ticker = C.QTimer(self)
+        self.ticker.timeout.connect(self.receive)
+        self.ticker.start(30)
+        self.controls()
+        self.resize(600, self.sizeHint().height())
+        self.connect_btn.setFocus()
+
+    def field(self, key, tip):
+        entry = W.QLineEdit(number(getattr(self.cfg, key)))
+        entry.setToolTip(tip)
+        entry.setMinimumWidth(106)
+        entry.editingFinished.connect(lambda k=key: self.commit(k))
+        self.fields[key] = entry
+        return entry
+
+    def msg(self, text, error=False):
+        self.note.setText(text)
+        self.note.setStyleSheet("color: #ac3729" if error else "color: #475f71")
+
+    def commit(self, key, quiet=False):
+        if key == "base":
+            self.debounce.stop()
+            if self.locked or self.pending:
+                return True
+        field = self.fields[key]
+        try:
+            raw = field.text().strip().replace(",", ".")
+            value = int(raw) if key == "timeout_ms" else float(raw)
+            cfg = replace(self.cfg, **{key: value})
+            if self.cfg != cfg:
+                cfg.save(self.args.config)
+                self.cfg = cfg
+                if self.connected and not self.bridge.halt.is_set():
+                    self.bridge.commands.put(("cfg", cfg))
+                else:
+                    self.msg("Настройки сохранены")
+            return True
+        except (ValueError, OverflowError, OSError) as exc:
+            if not quiet:
+                field.setText(number(getattr(self.cfg, key)))
+                self.msg(f"Значение не применено. {exc}", True)
+            return False
+
+    def controls(self):
+        busy = self.bridge is not None and not self.connected
+        self.port.setEnabled(self.bridge is None)
+        self.connect_btn.setEnabled(not busy)
+        self.connect_btn.setText("Disconnect" if self.connected else "Connect")
+        self.lock_btn.setEnabled(self.connected and not self.pending)
+        self.lock_btn.setChecked(self.locked)
+        for key, field in self.fields.items():
+            field.setEnabled(not busy and (key != "base" or not (self.pending or self.locked)))
+
+    def toggle_connect(self):
+        if self.bridge is not None:
+            self.stop()
+            return
+        try:
+            cfg = replace(self.cfg, port=self.port.currentText().strip())
+            cfg.save(self.args.config)
+        except (ValueError, OSError) as exc:
+            self.msg(str(exc), True)
+            return
+        self.cfg = cfg
+        self.count = 0
+        self.count_text.setText("Кадров  0")
+        self.atoms.setText("—")
+        self.bridge = Bridge(cfg, self.args.file, self.args.poll_ms, self.args.max_age_ms)
+        self.mode.setText("Подключение…")
+        self.msg("Ожидание ответа UNO")
+        self.controls()
+        self.bridge.start()
+
+    def toggle_lock(self):
+        self.pending = True
+        self.controls()
+        self.bridge.commands.put(("lock", not self.locked))
+
+    def stop(self):
+        self.connected = False
+        self.bridge.halt.set()
+        self.controls()
+        self.mode.setText("Отключение…")
+
+    def show_state(self, state, first=False):
+        self.locked = state.locked
+        self.pwm.setText(f"{100 * state.pwm / 255:.2f} %")
+        self.gauge.setValue(state.pwm)
+        self.pwm.setToolTip(f"Код ШИМ {state.pwm} / 255")
+        view = {
+            "BASE": ("Base", "Ручной режим. Измерения не меняют ШИМ"),
+            "ARMED": ("Lock", "Ожидание первого кадра. ШИМ равен Base"),
+            "PI": ("Lock", "Первый кадр. ШИМ равен Base" if first else "ПИ включён"),
+            "TIMEOUT": ("Lock · Timeout", "Нет свежих данных. ШИМ обнулён"),
+        }
+        title, note = view[state.mode]
+        self.mode.setText(f"{self.real_port}   ·   {title}")
+        self.mode.setStyleSheet("color: #b55116" if state.mode == "TIMEOUT" else "color: #087762")
+        self.msg(note)
+        self.controls()
+
+    def receive(self):
+        while self.bridge is not None:
+            try:
+                kind, data = self.bridge.events.get_nowait()
+            except queue.Empty:
+                break
+            if kind == "closed":
+                self.bridge = None
+                self.connected = self.locked = self.pending = False
+                self.mode.setText("Отключено")
+                self.mode.setStyleSheet("")
+                self.pwm.setText("—")
+                self.pwm.setToolTip("")
+                self.gauge.setValue(0)
+                self.msg(data or "Порт закрыт. ШИМ выключен", bool(data))
+                self.controls()
+                if self.closing:
+                    self.close()
+                return
+            if self.bridge.halt.is_set():
+                continue
+            if kind == "notice":
+                self.msg(data, True)
+                continue
+            if kind == "connected":
+                self.real_port, data = data
+                self.connected = True
+            elif kind == "lock":
+                self.pending = False
+            elif kind == "sample":
+                n, data = data
+                self.atoms.setText(f"{n:,.10g}".replace(",", " "))
+                self.count += 1
+                self.count_text.setText(f"Кадров  {self.count}")
+            self.show_state(data, kind == "sample" and data.dt == 0)
+
+    def closeEvent(self, event):
+        if self.bridge is None:
+            event.accept()
+        else:
+            self.closing = True
+            self.stop()
+            event.ignore()
+
+
+def launch(args):
+    W.QApplication.setAttribute(C.Qt.AA_EnableHighDpiScaling)
+    app = W.QApplication(sys.argv[:1])
+    app.setStyle("Fusion")
+    app.setFont(G.QFont("Segoe UI", 10))
+    app.setStyleSheet(STYLE)
+    try:
+        window = Window(args)
+    except Exception as exc:
+        W.QMessageBox.critical(None, "AtomPI", f"Ошибка параметров {args.config}\n{exc}")
+        return 1
+    window.show()
+    return app.exec_()

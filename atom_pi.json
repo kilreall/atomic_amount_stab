@@ -1,0 +1,8 @@
+{
+  "port": "auto",
+  "target": 10000000,
+  "kp": 1e-05,
+  "ki": 6e-07,
+  "base": 54.0,
+  "timeout_ms": 1000
+}
