@@ -1,10 +1,9 @@
 """Окно AtomPI. Обмен с UNO и чтение файла идут в отдельном потоке."""
-from dataclasses import replace
 import queue
 import sys
 from PyQt5 import QtCore as C, QtWidgets as W, QtGui as G
 from serial.tools import list_ports
-from atom_pi import Settings, Bridge
+from atom_pi import Session, Bridge, PI_FIELDS
 
 
 STYLE = """
@@ -72,7 +71,7 @@ class Window(W.QWidget):
     def __init__(self, args):
         super().__init__()
         self.args = args
-        self.cfg = Settings.read(args.config)
+        self.session = Session(args.config)
         self.bridge = None
         self.connected = self.locked = self.pending = self.closing = False
         self.count = 0
@@ -124,11 +123,11 @@ class Window(W.QWidget):
         layout.addWidget(live)
 
         base_box, base_row = card()
-        base_row.addWidget(label("Base, %", "heading"), 0, 0)
-        base_row.addWidget(label("Manual PWM and initial integral"), 1, 0)
+        base_row.addWidget(label("Base  ·  0–255", "heading"), 0, 0)
+        base_row.addWidget(label("Manual PWM  ·  Saved on exit"), 1, 0)
         base_row.setColumnStretch(0, 1)
         base_row.setColumnStretch(1, 1)
-        self.base = self.field("base", "0–100%. Press Enter or move the pointer out of the field to apply.")
+        self.base = self.field("base", "Integer from 0 to 255. Press Enter or move the pointer out of the field to apply.")
         base_row.addWidget(self.base, 0, 1, 2, 1)
         layout.addWidget(base_box)
 
@@ -143,13 +142,19 @@ class Window(W.QWidget):
         pi.addWidget(self.lock_btn, 0, 3)
         items = [("target", "Set Point", "Target atom count"),
                  ("timeout_ms", "Timeout, ms", "Maximum gap between measurements while locked (100–60000 ms)"),
-                 ("kp", "Kp", "PWM percentage points per atom"),
-                 ("ki", "Ki", "PWM percentage points per atom per frame")]
+                 ("kp", "Kp", "PWM counts per atom"),
+                 ("ki", "Ki", "PWM counts per atom per frame")]
+        self.tips = {key: tip for key, _, tip in items}
         for i, (name, title, tip) in enumerate(items):
             r, c = i // 2 + 1, (i % 2) * 2
             pi.addWidget(label(title), r, c)
             pi.addWidget(self.field(name, tip), r, c+1)
             pi.setColumnStretch(c+1, 1)
+        self.queue_note = label("")
+        self.queue_note.setStyleSheet("color: #915602; font-size: 13px;")
+        self.queue_note.setWordWrap(True)
+        self.queue_note.hide()
+        pi.addWidget(self.queue_note, 3, 0, 1, 4)
         layout.addWidget(pi_box)
 
         self.note = label("Connect to the UNO to read measurements.")
@@ -168,6 +173,30 @@ class Window(W.QWidget):
         self.controls()
         self.resize(600, self.sizeHint().height())
         self.connect_btn.setFocus()
+
+    @property
+    def cfg(self):
+        return self.session.active
+
+    def show_drafts(self, restore=False):
+        drafts = self.session.queued
+        for key in PI_FIELDS:
+            field = self.fields[key]
+            active = number(getattr(self.cfg, key))
+            if restore:
+                field.setText(active)
+            if key in drafts:
+                field.setStyleSheet("background: #fff4d9; border: 1px solid #d59c37;")
+                field.setToolTip(f"Active value: {active}. The new value applies on unlock.")
+            else:
+                field.setStyleSheet("")
+                field.setToolTip(self.tips[key])
+        self.queue_note.setText("Highlighted changes will be applied and saved on unlock.")
+        self.queue_note.setVisible(bool(drafts))
+
+    def discard_drafts(self):
+        self.session.queued.clear()
+        self.show_drafts(restore=True)
 
     def field(self, key, tip):
         entry = W.QLineEdit(number(getattr(self.cfg, key)))
@@ -195,48 +224,50 @@ class Window(W.QWidget):
         return super().eventFilter(source, event)
 
     def commit(self, key):
-        if key == "base" and (self.locked or self.pending):
+        if self.pending or (key == "base" and self.locked):
             return False
         field = self.fields[key]
         try:
             raw = field.text().strip().replace(",", ".")
-            value = int(raw) if key == "timeout_ms" else float(raw)
-            cfg = replace(self.cfg, **{key: value})
-            if self.cfg != cfg:
-                cfg.save(self.args.config)
-                self.cfg = cfg
+            value = int(raw) if key in ("base", "timeout_ms") else float(raw)
+            if self.locked:
+                self.session.stage(**{key: value})
+                self.show_drafts()
+            elif value != getattr(self.cfg, key):
+                cfg = self.session.apply(**{key: value})
                 if self.connected and not self.bridge.halt.is_set():
                     self.bridge.commands.put(("cfg", cfg))
+                elif key == "base":
+                    self.msg("Base updated. It will be saved on exit.")
                 else:
                     self.msg("Settings saved.")
             field.setModified(False)
             return True
         except (ValueError, OverflowError, OSError) as exc:
-            field.setText(number(getattr(self.cfg, key)))
+            value = self.session.queued.get(key, getattr(self.cfg, key))
+            field.setText(number(value))
             self.msg(f"Value not applied. {exc}", True)
             return False
 
     def controls(self):
         busy = self.bridge is not None and not self.connected
         self.port.setEnabled(self.bridge is None)
-        self.connect_btn.setEnabled(not busy)
+        self.connect_btn.setEnabled(not busy and not self.pending)
         self.connect_btn.setText("Disconnect" if self.connected else "Connect")
         self.lock_btn.setEnabled(self.connected and not self.pending)
         self.lock_btn.setChecked(self.locked)
         for key, field in self.fields.items():
-            field.setEnabled(not busy and (key != "base" or not (self.pending or self.locked)))
+            field.setEnabled(not busy and not self.pending and (key != "base" or not self.locked))
 
     def toggle_connect(self):
         if self.bridge is not None:
             self.stop()
             return
         try:
-            cfg = replace(self.cfg, port=self.port.currentText().strip())
-            cfg.save(self.args.config)
+            cfg = self.session.apply(port=self.port.currentText().strip())
         except (ValueError, OSError) as exc:
             self.msg(str(exc), True)
             return
-        self.cfg = cfg
         if self.base.isModified():
             self.base.setText(number(self.cfg.base))
         self.count = 0
@@ -249,6 +280,9 @@ class Window(W.QWidget):
         self.bridge.start()
 
     def toggle_lock(self):
+        for key in PI_FIELDS:
+            if self.fields[key].isModified():
+                self.commit(key)
         # A keyboard-only focus change cannot silently confirm an unfinished edit.
         if self.base.isModified():
             self.base.setText(number(self.cfg.base))
@@ -264,7 +298,7 @@ class Window(W.QWidget):
 
     def show_state(self, state, first=False):
         self.locked = state.locked
-        self.pwm.setText(f"{100 * state.pwm / 255:.2f} %")
+        self.pwm.setText(str(state.pwm))
         self.gauge.setValue(state.pwm)
         self.pwm.setToolTip(f"PWM code {state.pwm} / 255")
         view = {
@@ -287,6 +321,7 @@ class Window(W.QWidget):
                 break
             if kind == "closed":
                 self.bridge = None
+                self.discard_drafts()
                 self.connected = self.locked = self.pending = False
                 self.mode.setText("Disconnected")
                 self.mode.setStyleSheet("")
@@ -308,19 +343,39 @@ class Window(W.QWidget):
                 self.connected = True
             elif kind == "lock":
                 self.pending = False
+                # LOCK 0 must be acknowledged before any deferred CFG is sent.
+                if not data.locked and self.session.queued:
+                    try:
+                        cfg = self.session.unlock_confirmed()
+                    except OSError as exc:
+                        self.discard_drafts()
+                        W.QMessageBox.warning(self, "Settings unchanged", str(exc))
+                    else:
+                        self.bridge.commands.put(("cfg", cfg))
+                        self.show_drafts(restore=True)
             elif kind == "sample":
                 n, data = data
                 self.atoms.setText(f"{n:,.10g}".replace(",", " "))
                 self.count += 1
                 self.count_text.setText(f"Frames  {self.count}")
             self.show_state(data, kind == "sample" and data.dt == 0)
+            if self.closing and not self.pending:
+                self.stop()
 
     def closeEvent(self, event):
         if self.bridge is None:
+            try:
+                self.session.finish()
+            except OSError as exc:
+                self.closing = False
+                W.QMessageBox.warning(self, "Could not save Base", str(exc))
+                event.ignore()
+                return
             event.accept()
         else:
             self.closing = True
-            self.stop()
+            if not self.pending:
+                self.stop()
             event.ignore()
 
 

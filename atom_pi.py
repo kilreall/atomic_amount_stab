@@ -1,6 +1,6 @@
-"""Обмен с AtomPI v3 и чтение атомарно опубликованных измерений."""
+"""Обмен с AtomPI v4 и чтение атомарно опубликованных измерений."""
 from contextlib import contextmanager
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass, asdict, replace
 from pathlib import Path
 import json
 import os
@@ -22,7 +22,7 @@ class Settings:
     target: float
     kp: float
     ki: float
-    base: float
+    base: int
     timeout_ms: int
 
     def __post_init__(self):
@@ -32,20 +32,68 @@ class Settings:
             v = getattr(self, k)
             if type(v) not in (int, float) or not math.isfinite(v) or not 0 <= v <= 1e15:
                 raise ValueError(f"{k} is out of range.")
-        if self.target <= 0 or self.base > 100:
-            raise ValueError("Set Point must be positive and Base must be between 0 and 100%.")
+        if self.target <= 0:
+            raise ValueError("Set Point must be positive.")
+        if type(self.base) is not int or not 0 <= self.base <= 255:
+            raise ValueError("Base must be an integer from 0 to 255.")
         if type(self.timeout_ms) is not int or not 100 <= self.timeout_ms <= 60000:
             raise ValueError("Timeout must be between 100 and 60000 ms.")
 
     @classmethod
     def read(cls, path):
-        return cls(**json.loads(path.read_text(encoding="utf-8-sig")))
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+        if not isinstance(data, dict):
+            raise ValueError("Expected a JSON object.")
+        if data.pop("pwm_scale", 255) != 255:
+            raise ValueError("This version uses PWM codes from 0 to 255.")
+        return cls(**data)
 
     def save(self, path):
-        atomic_write(path, json.dumps(asdict(self), ensure_ascii=False, indent=2) + "\n")
+        atomic_write(path, json.dumps(dict(pwm_scale=255, **asdict(self)), ensure_ascii=False, indent=2) + "\n")
 
     def serial_line(self):
-        return f"CFG {self.target:.9g} {self.kp:.9g} {self.ki:.9g} {self.base:.9g} {self.timeout_ms}"
+        return f"CFG {self.target:.9g} {self.kp:.9g} {self.ki:.9g} {self.base} {self.timeout_ms}"
+
+
+PI_FIELDS = ("target", "kp", "ki", "timeout_ms")
+
+
+class Session:
+    """Разделяем настройки текущего опыта, отложенные поля и Base на диске."""
+    def __init__(self, path):
+        self.path = path
+        self.active = Settings.read(path)
+        self.saved = self.active
+        self.queued = {}
+
+    def stage(self, **edits):
+        if not edits.keys() <= set(PI_FIELDS):
+            raise ValueError("Only PI parameters can be queued.")
+        candidate = replace(self.active, **self.queued)
+        candidate = replace(candidate, **edits)
+        self.queued = {k: getattr(candidate, k) for k in PI_FIELDS
+                       if getattr(candidate, k) != getattr(self.active, k)}
+
+    def apply(self, **edits):
+        candidate = replace(self.active, **edits)
+        # Конфигурация порта и ПИ всегда сохраняет прежний Base на диске.
+        durable = replace(candidate, base=self.saved.base)
+        if durable != self.saved:
+            durable.save(self.path)
+            self.saved = durable
+        self.active = candidate
+        return candidate
+
+    def unlock_confirmed(self):
+        candidate = self.apply(**self.queued)
+        self.queued.clear()
+        return candidate
+
+    def finish(self):
+        # Черновики не входят в active. Только штатное завершение обновляет Base.
+        if self.active != self.saved:
+            self.active.save(self.path)
+            self.saved = self.active
 
 
 def resolve_port(name):
@@ -84,8 +132,8 @@ class Board:
                 if line.startswith(b"READY"):
                     break
             self.link.reset_input_buffer()
-            if self.request("HELLO") != "OK ATOMPI 3":
-                raise RuntimeError("Upload AtomPI.ino v3 to the UNO.")
+            if self.request("HELLO") != "OK ATOMPI 4":
+                raise RuntimeError("Upload AtomPI.ino v4 to the UNO.")
             return self
         except BaseException:
             self.link.close()
@@ -218,6 +266,8 @@ class Bridge(threading.Thread):
                         raise RuntimeError("Arduino did not confirm the requested Lock state.")
                     ready_ns = time.time_ns()
                 elif action == "cfg":
+                    if state.locked:
+                        raise RuntimeError("Cannot send settings while locked.")
                     if value.port != self.cfg.port:
                         raise ValueError("Disconnect before changing the port.")
                     state = board.send(value.serial_line())

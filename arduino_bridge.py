@@ -1,16 +1,15 @@
 """AtomPI. Отдельная программа связи. В обработчике КГ нужен только kg_writer."""
 import argparse
-from dataclasses import replace
 from pathlib import Path
 import queue
 import sys
 import threading
-from atom_pi import CONFIG, DEFAULT_FILE, Bridge, Settings
+from atom_pi import CONFIG, DEFAULT_FILE, Bridge, Settings, Session, PI_FIELDS
 
 
 def console(args):
-    cfg = Settings.read(args.config)
-    bridge = Bridge(cfg, args.file, args.poll_ms, args.max_age_ms)
+    session = Session(args.config)
+    bridge = Bridge(session.active, args.file, args.poll_ms, args.max_age_ms)
     inputs = queue.Queue()
 
     def keyboard():
@@ -34,7 +33,7 @@ def console(args):
             if kind == "connected":
                 port, data = data
                 connected = True
-                print(port, "Commands  lock, unlock, base 10, reload, q", flush=True)
+                print(port, "Commands  lock, unlock, base 51, target 1e7, kp 2e-5, ki 1e-6, timeout_ms 1000, reload, q", flush=True)
                 threading.Thread(target=keyboard, daemon=True).start()
             if kind == "notice":
                 print(data)
@@ -45,6 +44,10 @@ def console(args):
                 if kind in ("lock", "cfg"):
                     busy = False
                 locked = data.locked
+                if kind == "lock" and not locked and session.queued:
+                    cfg = session.unlock_confirmed()
+                    bridge.commands.put(("cfg", cfg))
+                    busy = True
                 print(data.mode, f"N={n}", f"PWM={data.pwm}/255", flush=True)
             if not connected or busy or inputs.empty():
                 continue
@@ -54,25 +57,34 @@ def console(args):
             if cmd in ("lock", "unlock"):
                 bridge.commands.put(("lock", cmd == "lock"))
                 busy = True
-            elif cmd.startswith("base ") or cmd == "reload":
+            elif cmd == "reload" or cmd.partition(" ")[0] in (*PI_FIELDS, "base"):
                 try:
-                    candidate = (Settings.read(args.config) if cmd == "reload" else
-                                 replace(cfg, base=float(cmd.split()[1].replace(",", "."))))
-                    if candidate.port != cfg.port or (locked and candidate.base != cfg.base):
-                        raise ValueError("Unlock to change Base. Disconnect to change the port.")
-                    candidate.save(args.config)
-                    cfg = candidate
-                    bridge.commands.put(("cfg", cfg))
-                    busy = True
-                except (ValueError, TypeError, OSError) as exc:
-                    print(exc)
+                    if cmd == "reload":
+                        fresh = Settings.read(args.config)
+                        if fresh.port != session.active.port:
+                            raise ValueError("Disconnect before changing the port.")
+                        changes = {key: getattr(fresh, key) for key in PI_FIELDS}
+                    else:
+                        key, _, raw = cmd.partition(" ")
+                        val = int(raw) if key in ("base", "timeout_ms") else float(raw.replace(",", "."))
+                        changes = {key: val}
+                    if locked:
+                        session.stage(**changes)
+                        print("Pending until unlock", session.queued, flush=True)
+                    else:
+                        cfg = session.apply(**changes)
+                        bridge.commands.put(("cfg", cfg))
+                        busy = True
+                except (KeyError, ValueError, TypeError, OSError, OverflowError) as exc:
+                    print(exc, flush=True)
             else:
-                print("lock / unlock / base 10 / reload / q")
+                print("lock / unlock / base / target / kp / ki / timeout_ms / reload / q")
     except KeyboardInterrupt:
         pass
     finally:
         bridge.halt.set()
         bridge.join()
+        session.finish()
     return 0
 
 

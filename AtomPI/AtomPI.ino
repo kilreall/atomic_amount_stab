@@ -1,4 +1,4 @@
-// UNO R3 | AtomPI v3 | USB Serial 115200 | активный высокий ШИМ D9
+// UNO R3 | AtomPI v4 | USB Serial 115200 | активный высокий ШИМ D9
 // Один новый пакет N соответствует одному шагу. Ki задан на кадр.
 #include <Arduino.h>
 #include <math.h>
@@ -9,8 +9,8 @@ const uint8_t LED_PIN = 9;
 const uint32_t LINK_MS = 2500;  // отдельный контроль соединения с ПК
 const uint8_t RX_SIZE = 144;
 struct Settings {
-  float target, kp, ki, base;
-  uint32_t timeoutMs;
+  float target, kp, ki;
+  uint32_t base, timeoutMs;
 };
 Settings cfg;
 enum Mode { OFF, BASE, ARMED, ACTIVE, NO_DATA };
@@ -23,9 +23,10 @@ char line[RX_SIZE];
 uint8_t used = 0;
 bool badLine = false;
 
-void output(float pct) {
-  pct = fminf(100.0f, fmaxf(0.0f, pct));
-  pwm = (uint8_t)(pct * 255.0f / 100.0f + 0.5f);
+// ПИ работает в кодах ШИМ. Округление только на выходе.
+void output(float code) {
+  code = fminf(255.0f, fmaxf(0.0f, code));
+  pwm = (uint8_t)(code + 0.5f);
   analogWrite(LED_PIN, pwm);
 }
 
@@ -113,7 +114,7 @@ void onSample(float n, uint32_t now, uint32_t* dt) {
     // Ограничиваем приращение интеграла в насыщении. Обратный ход разрешён.
     float u = p + integral;
     float step = cfg.ki * error;
-    integral += fminf(fmaxf(step, fminf(0.0f, -u)), fmaxf(0.0f, 100.0f - u));
+    integral += fminf(fmaxf(step, fminf(0.0f, -u)), fmaxf(0.0f, 255.0f - u));
     output(p + integral);
   }
   lastSample = now;
@@ -131,7 +132,7 @@ void handleLine() {
     shutdownPI();
     sessionOpen = true;
     lastLink = millis();
-    Serial.println(F("OK ATOMPI 3"));
+    Serial.println(F("OK ATOMPI 4"));
     return;
   }
   uint32_t now = millis();
@@ -141,21 +142,18 @@ void handleLine() {
   if (!strcmp(cmd, "CFG")) {
     Settings c;
     if (!readNumber(&c.target) || !readNumber(&c.kp) || !readNumber(&c.ki)
-        || !readNumber(&c.base) || !readInteger(&c.timeoutMs) || token()
-        || c.target <= 0 || c.base > 100 || c.timeoutMs < 100) {
+        || !readInteger(&c.base) || !readInteger(&c.timeoutMs) || token()
+        || c.target <= 0 || c.base > 255 || c.timeoutMs < 100) {
       fail(F("CFG")); return;
     }
-    if (mode != OFF && mode != BASE && c.base != cfg.base) {
-      fail(F("BASE_LOCKED")); return;
+    if (mode != OFF && mode != BASE) {
+      // Не менять ни выход, ни активные настройки во время Lock.
+      Serial.println(F("ERR LOCKED"));
+      return;
     }
     cfg = c;
-    if (mode == OFF || mode == BASE) {
-      mode = BASE;
-      output(cfg.base);
-    } else {
-      // При Ki = 0 интегратор хранит своё значение. CFG его не сбрасывает.
-      watchdog(now);          // Настройки не продлевают срок измерения.
-    }
+    mode = BASE;
+    output(cfg.base);
   } else if (mode == OFF) {
     fail(F("NO_CFG")); return;
   } else if (!strcmp(cmd, "LOCK")) {
@@ -186,7 +184,7 @@ void setup() {
   pinMode(LED_PIN, OUTPUT);
   shutdownPI();
   Serial.begin(115200);
-  Serial.println(F("READY ATOMPI 3"));
+  Serial.println(F("READY ATOMPI 4"));
 }
 
 void loop() {
