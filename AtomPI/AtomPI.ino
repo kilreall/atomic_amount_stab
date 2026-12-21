@@ -74,15 +74,15 @@ uint32_t onSample(float atomCount, uint32_t now) {
   if (mode == BASE) return 0;
 
   uint32_t intervalMs = 0;
+
   if (mode == ARMED || mode == NO_DATA) {
-    // Первый кадр после Lock или паузы: I1 = Base, u1 = I1.
     integral = cfg.base;
-    setPWM(integral);
     mode = ACTIVE;
   } else {
     intervalMs = now - lastSample;
-    setPWM(calculatePI(atomCount));
   }
+
+  setPWM(calculatePI(atomCount));
 
   lastSample = now;
   return intervalMs;

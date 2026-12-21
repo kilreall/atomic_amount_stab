@@ -50,11 +50,16 @@ class Settings:
     ki: float
     base: int
     timeout_ms: int
+    input_file: str = ""  # Полный путь, выбранный в окне. Пустая строка — DEFAULT_FILE.
 
     def __post_init__(self):
         """Проверить поля перед сохранением или отправкой на Arduino."""
         if not isinstance(self.port, str) or not self.port.strip():
             raise ValueError("Enter a port name or auto.")
+        if not isinstance(self.input_file, str) or "\x00" in self.input_file:
+            raise ValueError("Invalid input file path.")
+        if self.input_file and Path(self.input_file).suffix.lower() != ".txt":
+            raise ValueError("Select a TXT file for measurements.")
         for key in ("target", "kp", "ki", "base"):
             value = getattr(self, key)
             if (
@@ -86,13 +91,17 @@ class Settings:
         text = json.dumps(data, ensure_ascii=False, indent=2)
         atomic_write(path, text + "\n")
 
+    def measurement_path(self, override=None):
+        """Явный --file действует один запуск и имеет приоритет над сохранённым путём."""
+        return Path(override or self.input_file or DEFAULT_FILE).absolute()
+
     def serial_line(self):
         """Собрать команду CFG в порядке аргументов configurePI() в скетче."""
         return f"CFG {self.target:.9g} {self.kp:.9g} {self.ki:.9g} {self.base} {self.timeout_ms}"
 
 
 class Session:
-    """Разделяем настройки текущего опыта, отложенные поля и Base на диске."""
+    """Разделяем настройки текущего опыта, отложенные поля и настройки на диске."""
 
     def __init__(self, path):
         """Загрузить настройки из path. Сначала значения на диске и в памяти равны."""
@@ -115,10 +124,10 @@ class Session:
                 self.queued[key] = value
 
     def apply(self, **edits):
-        """Применить изменения, сохранить всё, кроме нового Base, и вернуть настройки."""
+        """Применить изменения, оставив запись Base и пути до выхода."""
         candidate = replace(self.active, **edits)
-        # Конфигурация порта и ПИ всегда сохраняет прежний Base на диске.
-        to_save = replace(candidate, base=self.saved.base)
+        # Смена порта или ПИ не должна досрочно сохранять Base и путь.
+        to_save = replace(candidate, base=self.saved.base, input_file=self.saved.input_file)
         if to_save != self.saved:
             to_save.save(self.path)
             self.saved = to_save
@@ -132,7 +141,7 @@ class Session:
         return candidate
 
     def finish(self):
-        """При штатном выходе сохранить подтверждённый Base без отложенных правок."""
+        """При штатном выходе сохранить Base и путь без отложенных правок ПИ."""
         if self.active != self.saved:
             self.active.save(self.path)
             self.saved = self.active

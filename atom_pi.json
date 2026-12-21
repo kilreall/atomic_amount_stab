@@ -4,6 +4,7 @@
   "target": 10000000,
   "kp": 2.55e-05,
   "ki": 1.53e-06,
-  "base": 0,
-  "timeout_ms": 1000
+  "base": 50,
+  "timeout_ms": 5000,
+  "input_file": "C:\\Users\\MakarovAO\\Desktop\\Adamov_Kirill\\atomic_amount_stab\\atoms.txt"
 }

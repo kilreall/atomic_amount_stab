@@ -7,6 +7,7 @@
 
 import queue
 import sys
+from pathlib import Path
 
 from PyQt5 import QtCore, QtGui, QtWidgets
 from serial.tools import list_ports
@@ -32,6 +33,9 @@ QLineEdit, QComboBox {
 }
 QLineEdit:focus, QComboBox:focus { border: 1px solid #146dba; background: #ffffff; }
 QLineEdit:disabled, QComboBox:disabled { color: #536978; background: #edf2f5; }
+QLineEdit#path, QPushButton#browse {
+  min-height: 22px; padding: 1px 7px; font-size: 13px;
+}
 QComboBox QLineEdit { padding: 0; background: transparent; border: 0; }
 QPushButton { background: white; font-weight: 600; color: #204862; padding: 0 15px;
   border: 1px solid #b4c8d6; border-radius: 6px; min-height: 34px; }
@@ -94,6 +98,7 @@ class Window(QtWidgets.QWidget):
         super().__init__()
         self.args = args
         self.session = Session(args.config)
+        self.input_path = self.cfg.measurement_path(args.file)
         self.bridge = None
         self.connected = False  # получили подтверждение от UNO
         self.locked = False  # подтверждённое состояние Lock
@@ -219,17 +224,63 @@ class Window(QtWidgets.QWidget):
         return pi_box
 
     def add_footer(self, layout):
-        """Добавить в layout сообщение о состоянии и путь к файлу измерений."""
+        """Поместить статус и одну компактную строку пути внизу окна."""
         self.note = label("Connect to the UNO to read measurements.")
         self.note.setWordWrap(True)
         self.note.setMinimumHeight(20)
         layout.addWidget(self.note)
-        file_info = label("Input file   ·   " + self.args.file.name)
-        file_info.setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse)
-        file_info.setWordWrap(True)
-        file_info.setToolTip(str(self.args.file))
-        file_info.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Preferred)
-        layout.addWidget(file_info)
+
+        row = QtWidgets.QHBoxLayout()
+        row.setSpacing(8)
+        row.addWidget(label("Input file"))
+        self.path_edit = QtWidgets.QLineEdit(str(self.input_path))
+        self.path_edit.setObjectName("path")
+        self.path_edit.setAccessibleName("Input file")
+        self.path_edit.setToolTip(str(self.input_path))
+        self.path_edit.textChanged.connect(self.path_edit.setToolTip)
+        self.path_edit.returnPressed.connect(self.commit_path)
+        row.addWidget(self.path_edit, 1)
+        self.browse_btn = QtWidgets.QPushButton("Browse…")
+        self.browse_btn.setObjectName("browse")
+        self.browse_btn.clicked.connect(self.browse_file)
+        row.addWidget(self.browse_btn)
+        layout.addLayout(row)
+
+    def browse_file(self):
+        """Выбрать готовый файл обмена. При отмене оставить текст поля как есть."""
+        start = self.input_path if self.input_path.parent.is_dir() else self.args.config.parent
+        name, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self, "Select measurement file", str(start), "Text files (*.txt)"
+        )
+        if name:
+            self.path_edit.setText(name)
+            self.commit_path()
+
+    def commit_path(self):
+        """Проверить путь перед подключением или выходом. Запись в JSON только при выходе."""
+        text = self.path_edit.text().strip()
+        if text == str(self.input_path):
+            return True
+        try:
+            # Проводник Windows может копировать путь вместе с кавычками.
+            if text.startswith('"') and text.endswith('"'):
+                text = text[1:-1]
+            path = Path(text).expanduser().absolute()
+            if path.suffix.lower() != ".txt" or not path.parent.is_dir():
+                raise ValueError("Enter a .txt file path in an existing folder.")
+            if path.exists() and not path.is_file():
+                raise ValueError("Select a file, not a folder.")
+            self.session.apply(input_file=str(path))
+        except (ValueError, RuntimeError, OSError) as exc:
+            self.msg(str(exc), True)
+            self.path_edit.setFocus()
+            self.path_edit.selectAll()
+            return False
+
+        self.input_path = path
+        self.path_edit.setText(str(path))
+        self.msg("Input file updated. The path will be saved on exit.")
+        return True
 
     # 3. Настройки и подтверждение ввода
 
@@ -327,6 +378,12 @@ class Window(QtWidgets.QWidget):
         """Обновить доступность кнопок и полей, пока плате отправляются команды."""
         busy = self.bridge is not None and not self.connected
         self.port.setEnabled(self.bridge is None)
+        self.browse_btn.setEnabled(self.bridge is None)
+        self.path_edit.setReadOnly(self.bridge is not None)
+        self.browse_btn.setToolTip(
+            "Select the measurement TXT file" if self.bridge is None
+            else "Disconnect to change the input file"
+        )
         self.connect_btn.setEnabled(not busy and not self.pending)
         self.connect_btn.setText("Disconnect" if self.connected else "Connect")
         self.lock_btn.setEnabled(self.connected and not self.pending)
@@ -339,7 +396,15 @@ class Window(QtWidgets.QWidget):
         if self.bridge is not None:
             self.stop()
             return
+        if not self.commit_path():
+            return
         try:
+            if not self.input_path.parent.is_dir():
+                self.msg("Input folder unavailable. Select a different file.", True)
+                return
+            if self.input_path.exists() and not self.input_path.is_file():
+                self.msg("The selected input path is not a file.", True)
+                return
             cfg = self.session.apply(port=self.port.currentText().strip())
         except (ValueError, OSError) as exc:
             self.msg(str(exc), True)
@@ -349,7 +414,7 @@ class Window(QtWidgets.QWidget):
         self.count = 0
         self.count_text.setText("Frames  0")
         self.atoms.setText("—")
-        self.bridge = Bridge(cfg, self.args.file, self.args.poll_ms, self.args.max_age_ms)
+        self.bridge = Bridge(cfg, self.input_path, self.args.poll_ms, self.args.max_age_ms)
         self.mode.setText("Connecting…")
         self.msg("Waiting for the UNO to respond…")
         self.controls()
@@ -468,7 +533,7 @@ class Window(QtWidgets.QWidget):
             self.close()
 
     def closeEvent(self, event):
-        """При запросе закрытия окна сначала дождаться остановки платы и сохранить Base."""
+        """При запросе закрытия окна сначала дождаться остановки платы и сохранить Base и путь."""
         # После STOP поток пришлёт closed. Тогда on_disconnected снова вызовет close().
         if self.bridge is not None:
             self.closing = True
@@ -477,11 +542,17 @@ class Window(QtWidgets.QWidget):
             event.ignore()
             return
 
+        if not self.commit_path():
+            # Не записывать ошибочный путь. Повторное закрытие оставит прежний.
+            self.path_edit.setText(str(self.input_path))
+            self.msg("Invalid path. Previous path restored. Close again or edit the path.", True)
+            event.ignore()
+            return
         try:
             self.session.finish()
         except OSError as exc:
             self.closing = False
-            QtWidgets.QMessageBox.warning(self, "Could not save Base", str(exc))
+            QtWidgets.QMessageBox.warning(self, "Could not save settings", str(exc))
             event.ignore()
             return
         event.accept()

@@ -8,7 +8,6 @@ from pathlib import Path
 
 from atom_pi import (
     CONFIG,
-    DEFAULT_FILE,
     PI_FIELDS,
     Bridge,
     Session,
@@ -22,14 +21,16 @@ from atom_pi import (
 def parse_arguments():
     """Прочитать пути и временные интервалы командной строки."""
     parser = argparse.ArgumentParser(description="Atoms number stabilization • Arduino UNO R3")
-    parser.add_argument("--file", type=Path, default=DEFAULT_FILE)
+    parser.add_argument("--file", type=Path, help="Override the saved input file for this run")
     parser.add_argument("--config", type=Path, default=CONFIG)
     parser.add_argument("--poll-ms", type=int, default=5)
     parser.add_argument("--max-age-ms", type=int, default=500)
     parser.add_argument("--console", action="store_true")
     args = parser.parse_args()
-    args.file, args.config = args.file.resolve(), args.config.resolve()
-    if args.file.suffix.lower() != ".txt" or args.config.suffix.lower() != ".json":
+    args.config = args.config.resolve()
+    if args.file is not None:
+        args.file = args.file.resolve()
+    if (args.file and args.file.suffix.lower() != ".txt") or args.config.suffix.lower() != ".json":
         parser.error("Select separate .txt and .json files.")
     if min(args.poll_ms, args.max_age_ms) < 1:
         parser.error("Intervals must be positive.")
@@ -166,7 +167,8 @@ class Console:
 def console(args):
     """Открыть сеанс связи, а при выходе дождаться STOP и сохранить Base."""
     session = Session(args.config)
-    bridge = Bridge(session.active, args.file, args.poll_ms, args.max_age_ms)
+    path = session.active.measurement_path(args.file)
+    bridge = Bridge(session.active, path, args.poll_ms, args.max_age_ms)
     bridge.start()
     try:
         return Console(session, bridge).run()
