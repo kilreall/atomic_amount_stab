@@ -388,6 +388,7 @@ class Window(QtWidgets.QWidget):
         self.connect_btn.setText("Disconnect" if self.connected else "Connect")
         self.lock_btn.setEnabled(self.connected and not self.pending)
         self.lock_btn.setChecked(self.locked)
+        self.lock_btn.setText("Unlock" if self.locked else "Lock")
         for key, field in self.fields.items():
             field.setEnabled(not busy and not self.pending and (key != "base" or not self.locked))
 
