@@ -1,10 +1,20 @@
-// AtomPI 4.2, Arduino UNO R3. Протокол ATOMPI 4, USB Serial 115200.
+// AtomPI D11, на основе 4.2. Arduino UNO R3 (ATmega328P). Протокол ATOMPI 4, USB Serial 115200.
 //
 // Путь одного измерения: handleLine -> onSample -> calculatePI -> setPWM.
 // Для изменения закона регулирования начните с calculatePI.
 // Время между кадрами измеряется для статуса. В расчёт Ki оно не входит.
 
+// Вход разрешения D11 (ICSP 4, PB3), общий GND (ICSP 6).
+// HIGH разрешает ШИМ, LOW гасит выход даже в режиме Base.
+// Внешний резистор 10 кОм от D11 к GND. Для активного высокого входа драйвера.
+// ШИМ D9 стандартной частоты, фаза таймера с D11 не синхронизируется.
 #include <Arduino.h>
+#include <avr/interrupt.h>
+#include <util/atomic.h>
+
+#if !defined(__AVR_ATmega328P__)
+#error "Select an Arduino UNO R3 with ATmega328P"
+#endif
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -12,6 +22,7 @@
 // 1. Параметры и состояние -------------------------------------------------
 
 const uint8_t LED_PIN = 9;
+const uint8_t TRIGGER_PIN = 11;  // D11 = PB3 = PCINT3. При смене пина нужны другие регистры.
 const uint8_t PWM_MAX = 255;
 const uint32_t LINK_TIMEOUT_MS = 2500;  // пауза во всех командах, включая PING
 const uint8_t RX_SIZE = 144;            // длина строки с завершающим нулём
@@ -35,7 +46,8 @@ enum Mode {
 Settings cfg;
 Mode mode = OFF;
 float integral = 0;
-uint8_t pwm = 0;
+volatile uint8_t requestedPWM = 0;  // Последняя команда от Base или ПИ
+volatile uint8_t pwm = 0;           // Код, заданный D9 с учётом D11, для ответа ПК
 
 bool sessionOpen = false;
 uint32_t lastLink = 0;
@@ -43,7 +55,7 @@ uint32_t lastSample = 0;
 
 // 2. Расчёт ПИ и управление выходом ---------------------------------------
 
-// Один шаг ПИ со второго кадра. Возвращает код ШИМ до округления.
+// Один шаг ПИ с первого кадра. Возвращает код ШИМ до округления.
 // integral хранит дробную часть между вызовами, даже если ШИМ не изменился.
 float calculatePI(float atomCount) {
   const float error = cfg.target - atomCount;
@@ -62,11 +74,37 @@ float calculatePI(float atomCount) {
   return proportional + integral;
 }
 
-// Ограничить команду диапазоном D9 и округлить один раз перед записью.
+// Единственное место записи на D9. Вызывается при запрещённых прерываниях.
+void applyTrigger() {
+  const bool enabled = (PINB & _BV(PB3)) != 0;
+  const uint8_t output = enabled ? requestedPWM : 0;
+  analogWrite(LED_PIN, output);
+  pwm = output;
+}
+
+// Любое изменение D11, включая спад. ПИ, Serial и таймеры здесь не трогаем.
+ISR(PCINT0_vect) {
+  applyTrigger();
+}
+
+void setupTrigger() {
+  pinMode(TRIGGER_PIN, INPUT);
+  ATOMIC_BLOCK(ATOMIC_RESTORESTATE) {
+    PCMSK0 |= _BV(PCINT3);  // Разрешить отслеживание D11
+    PCIFR = _BV(PCIF0);     // Сбросить прежний флаг группы B
+    PCICR |= _BV(PCIE0);    // Разрешить прерывание группы B
+    applyTrigger();         // Учесть исходный уровень до первого изменения
+  }
+}
+
+// При LOW запоминаем новую команду до открытия окна, выход остаётся нулевым.
 void setPWM(float code) {
   const float bounded = constrain(code, 0.0f, (float)PWM_MAX);
-  pwm = (uint8_t)(bounded + 0.5f);
-  analogWrite(LED_PIN, pwm);
+  const uint8_t next = (uint8_t)(bounded + 0.5f);
+  ATOMIC_BLOCK(ATOMIC_RESTORESTATE) {
+    requestedPWM = next;
+    applyTrigger();
+  }
 }
 
 // Обработать свежее N. Результат — интервал для ответа ПК, в миллисекундах.
@@ -74,16 +112,16 @@ uint32_t onSample(float atomCount, uint32_t now) {
   if (mode == BASE) return 0;
 
   uint32_t intervalMs = 0;
-
   if (mode == ARMED || mode == NO_DATA) {
+    // Начальное состояние до первой коррекции после Lock или Timeout.
     integral = cfg.base;
     mode = ACTIVE;
   } else {
     intervalMs = now - lastSample;
   }
 
+  // Каждый принятый кадр при Lock даёт ровно один шаг ПИ, включая первый.
   setPWM(calculatePI(atomCount));
-
   lastSample = now;
   return intervalMs;
 }
@@ -305,6 +343,7 @@ void receiveByte(int value) {
 void setup() {
   pinMode(LED_PIN, OUTPUT);
   shutdownPI();
+  setupTrigger();
   Serial.begin(115200);
   Serial.println(F("READY ATOMPI 4"));
 }
